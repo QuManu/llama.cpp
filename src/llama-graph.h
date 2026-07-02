@@ -200,6 +200,19 @@ public:
     const llama_kv_cache_context * mctx;
 };
 
+class llm_graph_input_deberta_rel : public llm_graph_input_i {
+public:
+    llm_graph_input_deberta_rel(const llama_hparams & hparams) : hparams(hparams) {}
+    virtual ~llm_graph_input_deberta_rel() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    ggml_tensor * c2p_gather = nullptr; // I32 [n_tokens * n_tokens * n_head]
+    ggml_tensor * p2c_gather = nullptr; // I32 [n_tokens * n_tokens * n_head]
+
+    const llama_hparams hparams;
+};
+
 class llm_graph_input_out_ids : public llm_graph_input_i {
 public:
     llm_graph_input_out_ids(
@@ -1040,6 +1053,22 @@ struct llm_graph_context {
     ggml_tensor * build_inp_pos_bucket_dec() const;
     ggml_tensor * build_pos_bias(ggml_tensor * pos_bucket, ggml_tensor * attn_rel_b) const;
 
+    llm_graph_input_deberta_rel * build_inp_deberta_rel() const;
+
+    ggml_tensor * build_deberta_disentangled_bias(
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * pos_embd,
+            ggml_tensor * pos_norm_w,
+            ggml_tensor * pos_norm_b,
+            ggml_tensor * wq,
+            ggml_tensor * wk,
+            ggml_tensor * wq_b,
+            ggml_tensor * wk_b,
+            ggml_tensor * c2p_gather,
+            ggml_tensor * p2c_gather,
+            int il) const;
+
     //
     // attention
     //
@@ -1232,3 +1261,4 @@ struct llm_graph_context {
 
 // TODO: better name
 int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buckets, bool bidirectional);
+int32_t llama_deberta_log_bucket_position(int32_t relative_pos, int32_t bucket_size, int32_t max_position);

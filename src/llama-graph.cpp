@@ -13,6 +13,7 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -210,6 +211,50 @@ void llm_graph_input_pos_bucket::set_input(const llama_ubatch * ubatch) {
 void llm_graph_input_pos_bucket_kv::set_input(const llama_ubatch * ubatch) {
     if (pos_bucket) {
         mctx->set_input_pos_bucket(pos_bucket, ubatch);
+    }
+}
+
+void llm_graph_input_deberta_rel::set_input(const llama_ubatch * ubatch) {
+    if (!c2p_gather || !p2c_gather) {
+        return;
+    }
+
+    const int64_t n_tokens = ubatch->n_tokens;
+    const int32_t bucket_size = (int32_t) hparams.n_rel_attn_bkts;
+    int32_t max_position = (int32_t) hparams.n_ctx_train;
+    if (max_position < 1) {
+        max_position = 512;
+    }
+
+    const int32_t att_span = bucket_size > 0 ? bucket_size : max_position;
+    const int32_t n_rel_slots = att_span * 2;
+    const int64_t n_head      = hparams.n_head_kv();
+    const int64_t n_sq        = n_tokens * n_tokens;
+    const int64_t head_stride = n_tokens * n_rel_slots;
+
+    GGML_ASSERT(ggml_backend_buffer_is_host(c2p_gather->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host(p2c_gather->buffer));
+
+    int32_t * c2p_data = (int32_t *) c2p_gather->data;
+    int32_t * p2c_data = (int32_t *) p2c_gather->data;
+
+    for (int64_t ih = 0; ih < n_head; ++ih) {
+        for (int64_t q = 0; q < n_tokens; ++q) {
+            for (int64_t k = 0; k < n_tokens; ++k) {
+                int32_t rel = (int32_t) (ubatch->pos[q] - ubatch->pos[k]);
+                if (bucket_size > 0 && max_position > 0) {
+                    rel = llama_deberta_log_bucket_position(rel, bucket_size, max_position);
+                }
+
+                const int32_t c2p_idx = std::clamp(rel + att_span, 0, n_rel_slots - 1);
+                const int32_t p2c_idx = std::clamp(-rel + att_span, 0, n_rel_slots - 1);
+
+                const int64_t flat = ih * n_sq + q * n_tokens + k;
+                const int64_t head_off = ih * head_stride;
+                c2p_data[flat] = (int32_t) (q + c2p_idx * (int64_t) n_tokens + head_off);
+                p2c_data[flat] = (int32_t) (k + p2c_idx * (int64_t) n_tokens + head_off);
+            }
+        }
     }
 }
 
@@ -2357,6 +2402,103 @@ ggml_tensor * llm_graph_context::build_inp_pos_bucket_dec() const {
     return cur;
 }
 
+llm_graph_input_deberta_rel * llm_graph_context::build_inp_deberta_rel() const {
+    auto inp = std::make_unique<llm_graph_input_deberta_rel>(hparams);
+
+    const int64_t n_head = hparams.n_head_kv();
+    const int64_t n_sq   = n_tokens * n_tokens;
+
+    inp->c2p_gather = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_sq * n_head);
+    ggml_set_input(inp->c2p_gather);
+
+    inp->p2c_gather = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_sq * n_head);
+    ggml_set_input(inp->p2c_gather);
+
+    return (llm_graph_input_deberta_rel *) res->add_input(std::move(inp));
+}
+
+static ggml_tensor * deberta_gather_scores(
+        ggml_context * ctx0,
+        ggml_tensor * scores,      // [n_tokens, n_rel_slots, n_head]
+        ggml_tensor * gather_lin,  // I32 [n_tokens * n_tokens * n_head]
+        int64_t n_tokens,
+        int64_t n_head) {
+    const int64_t n_sq = n_tokens * n_tokens;
+
+    ggml_tensor * src = ggml_cont(ctx0, ggml_reshape_1d(ctx0, scores, ggml_nelements(scores)));
+    src = ggml_reshape_2d(ctx0, src, 1, ggml_nelements(scores));
+
+    ggml_tensor * gathered = ggml_get_rows(ctx0, src, gather_lin);
+    gathered = ggml_reshape_2d(ctx0, gathered, n_sq, n_head);
+    return ggml_reshape_3d(ctx0, gathered, n_tokens, n_tokens, n_head);
+}
+
+ggml_tensor * llm_graph_context::build_deberta_disentangled_bias(
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * pos_embd,
+        ggml_tensor * pos_norm_w,
+        ggml_tensor * pos_norm_b,
+        ggml_tensor * wq,
+        ggml_tensor * wk,
+        ggml_tensor * wq_b,
+        ggml_tensor * wk_b,
+        ggml_tensor * c2p_gather,
+        ggml_tensor * p2c_gather,
+        int il) const {
+    const int64_t n_embd_head = hparams.n_embd_head_k();
+    const int64_t n_head      = hparams.n_head_kv();
+    const int32_t bucket_size = (int32_t) hparams.n_rel_attn_bkts;
+    int32_t max_position = (int32_t) hparams.n_ctx_train;
+    if (max_position < 1) {
+        max_position = 512;
+    }
+    const int64_t n_rel_slots = (bucket_size > 0 ? bucket_size : max_position) * 2;
+
+    ggml_tensor * rel = build_norm(pos_embd, pos_norm_w, pos_norm_b, LLM_NORM, il);
+    cb(rel, "deberta_rel_embd", il);
+
+    ggml_tensor * pos_k = build_lora_mm(wk, rel);
+    if (wk_b) {
+        pos_k = ggml_add(ctx0, pos_k, wk_b);
+    }
+    cb(pos_k, "deberta_pos_k", il);
+
+    ggml_tensor * pos_q = build_lora_mm(wq, rel);
+    if (wq_b) {
+        pos_q = ggml_add(ctx0, pos_q, wq_b);
+    }
+    cb(pos_q, "deberta_pos_q", il);
+
+    pos_k = ggml_reshape_3d(ctx0, pos_k, n_embd_head, n_head, n_rel_slots);
+    pos_q = ggml_reshape_3d(ctx0, pos_q, n_embd_head, n_head, n_rel_slots);
+
+    // batched matmul across all heads: [n_tokens, n_rel_slots, n_head]
+    ggml_tensor * q_batched = ggml_permute(ctx0, q_cur, 0, 2, 1, 3);
+    ggml_tensor * k_batched = ggml_permute(ctx0, k_cur, 0, 2, 1, 3);
+    ggml_tensor * pk_batched = ggml_permute(ctx0, pos_k, 0, 2, 1, 3);
+    ggml_tensor * pq_batched = ggml_permute(ctx0, pos_q, 0, 2, 1, 3);
+
+    q_batched  = ggml_cont(ctx0, q_batched);
+    k_batched  = ggml_cont(ctx0, k_batched);
+    pk_batched = ggml_cont(ctx0, pk_batched);
+    pq_batched = ggml_cont(ctx0, pq_batched);
+
+    ggml_tensor * c2p = ggml_mul_mat(ctx0, q_batched, pk_batched);
+    cb(c2p, "deberta_c2p", il);
+
+    ggml_tensor * p2c = ggml_mul_mat(ctx0, k_batched, pq_batched);
+    cb(p2c, "deberta_p2c", il);
+
+    ggml_tensor * c2p_bias = deberta_gather_scores(ctx0, c2p, c2p_gather, n_tokens, n_head);
+    ggml_tensor * p2c_bias = deberta_gather_scores(ctx0, p2c, p2c_gather, n_tokens, n_head);
+
+    ggml_tensor * rel_bias = ggml_add(ctx0, c2p_bias, p2c_bias);
+    cb(rel_bias, "deberta_rel_bias", il);
+
+    return rel_bias;
+}
+
 ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_tensor * attn_rel_b) const {
     ggml_tensor * pos_bucket_1d = ggml_reshape_1d(ctx0, pos_bucket, pos_bucket->ne[0] * pos_bucket->ne[1]);
     cb(pos_bucket_1d, "pos_bucket_1d", -1);
@@ -3473,6 +3615,24 @@ void llm_graph_context::build_sampling() const {
         }
     }
     */
+}
+
+int32_t llama_deberta_log_bucket_position(int32_t relative_pos, int32_t bucket_size, int32_t max_position) {
+    const int32_t mid = bucket_size / 2;
+    const int32_t abs_pos = (relative_pos < mid && relative_pos > -mid)
+        ? (mid - 1)
+        : std::abs(relative_pos);
+
+    if (abs_pos <= mid) {
+        return relative_pos;
+    }
+
+    const float log_pos = ceilf(
+        logf(1.0f * abs_pos / mid) / logf(1.0f * (max_position - 1) / mid) * (mid - 1)
+    ) + mid;
+
+    const int32_t sign = relative_pos < 0 ? -1 : 1;
+    return (int32_t) (log_pos * sign);
 }
 
 int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buckets, bool bidirectional) {

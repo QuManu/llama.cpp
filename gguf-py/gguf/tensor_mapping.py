@@ -71,6 +71,7 @@ class TensorNameMap:
             "embeddings.position_embeddings",  # bert
             "wpe",                             # gpt2
             "model.embed_positions",           # rugpt3xl
+            "encoder.rel_embeddings",          # deberta-v2
         ),
 
         # Output
@@ -116,6 +117,7 @@ class TensorNameMap:
             "model.transformer.ln_f",                  # llada
             "final_norm",                              # modern-bert
             "model.norm",                              # cogvlm
+            "encoder.LayerNorm",                       # deberta-v2
         ),
 
         # Rope frequencies
@@ -258,6 +260,7 @@ class TensorNameMap:
             "model.layers.{bid}.self_attn.q_proj_no_perm",               # llama-custom
             "layers.{bid}.attention.wq",                                 # llama-pth
             "encoder.layer.{bid}.attention.self.query",                  # bert
+            "encoder.layer.{bid}.attention.self.query_proj",             # deberta-v2
             "transformer.layer.{bid}.attention.q_lin",                   # distillbert
             "transformer.h.{bid}.attn.q_proj",                           # gpt-j
             "model.layers.layers.{bid}.self_attn.q_proj",                # plamo
@@ -278,6 +281,7 @@ class TensorNameMap:
             "model.layers.{bid}.self_attn.k_proj_no_perm",             # llama-custom
             "layers.{bid}.attention.wk",                               # llama-pth
             "encoder.layer.{bid}.attention.self.key",                  # bert
+            "encoder.layer.{bid}.attention.self.key_proj",             # deberta-v2
             "transformer.layer.{bid}.attention.k_lin",                 # distillbert
             "transformer.h.{bid}.attn.k_proj",                         # gpt-j
             "transformer.h.{bid}.attn.k",                              # refact
@@ -298,6 +302,7 @@ class TensorNameMap:
             "layers.{bid}.self_attn.v_proj",                             # embeddinggemma
             "layers.{bid}.attention.wv",                                 # llama-pth
             "encoder.layer.{bid}.attention.self.value",                  # bert
+            "encoder.layer.{bid}.attention.self.value_proj",             # deberta-v2
             "transformer.layer.{bid}.attention.v_lin",                   # distillbert
             "transformer.h.{bid}.attn.v_proj",                           # gpt-j
             "transformer.h.{bid}.attn.v",                                # refact
@@ -1296,6 +1301,7 @@ class TensorNameMap:
             "pre_classifier",   # distillbert
             "dense",            # neobert
             "head.dense",       # modern-bert
+            "pooler.dense",     # deberta-v2
         ),
 
         MODEL_TENSOR.CLS_OUT: (

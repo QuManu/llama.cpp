@@ -586,6 +586,121 @@ class JinaBertV2Model(BertModel):
             raise NotImplementedError(f'Tokenizer {tokenizer_class} is not supported for JinaBertModel')
 
 
+@ModelBase.register("DebertaV2ForSequenceClassification", "DebertaV2Model", "DebertaV2ForTokenClassification")
+class DebertaV2Model(BertModel):
+    model_arch = gguf.MODEL_ARCH.DEBERTA_V2
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # infer n_cls_out from classifier weight when id2label is absent
+        if not self.cls_out_labels:
+            cls_key = next((k for k in self.model_tensors if k.endswith("classifier.weight")), None)
+            if cls_key is not None:
+                n_out = self.model_tensors[cls_key]().shape[0]
+                if n_out > 1:
+                    self.cls_out_labels = {str(i): f"LABEL_{i}" for i in range(n_out)}
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        if position_buckets := self.hparams.get("position_buckets"):
+            self.gguf_writer.add_relative_attn_buckets_count(position_buckets)
+        if self.cls_out_labels:
+            n_cls_out = len(self.cls_out_labels)
+            self.gguf_writer.add_pooling_type(gguf.PoolingType.RANK)
+            self.gguf_writer.add_embedding_length_out(n_cls_out)
+
+    def set_vocab(self):
+        from base64 import b64decode
+        from transformers import AutoTokenizer
+
+        tokenizer_path = self.dir_model / "tokenizer.json"
+        tokenizer_config_path = self.dir_model / "tokenizer_config.json"
+
+        with open(tokenizer_path, "r", encoding="utf-8") as fp:
+            tokenizer_json = json.load(fp)
+
+        tokenizer_config_json = {}
+        if tokenizer_config_path.is_file():
+            with open(tokenizer_config_path, "r", encoding="utf-8") as fp:
+                tokenizer_config_json = json.load(fp)
+
+        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+
+        add_prefix = getattr(tokenizer, "add_prefix_space", True)
+        remove_whitespaces = getattr(tokenizer, "clean_up_tokenization_spaces", True)
+
+        # find precompiled_charsmap in possibly-nested normalizer
+        normalizer = tokenizer_json.get("normalizer", {})
+        precompiled_charsmap = b""
+        if normalizer.get("type") == "Precompiled":
+            precompiled_charsmap = b64decode(normalizer["precompiled_charsmap"])
+        elif normalizer.get("type") == "Sequence":
+            for norm in normalizer.get("normalizers", []):
+                if norm.get("type") == "Precompiled":
+                    precompiled_charsmap = b64decode(norm["precompiled_charsmap"])
+                    break
+
+        vocab_size = max(self.hparams.get("vocab_size", 0), tokenizer.vocab_size)
+
+        tokens = [f"[PAD{i}]".encode("utf-8") for i in range(vocab_size)]
+        scores = [-10000.0] * vocab_size
+        toktypes = [SentencePieceTokenTypes.UNUSED] * vocab_size
+
+        added_vocab = tokenizer.get_added_vocab()
+        unk_token = tokenizer_config_json.get("unk_token", "[UNK]")
+        unk_token_id = added_vocab.get(unk_token, tokenizer_json["model"].get("unk_id", 3))
+
+        for token_id in range(tokenizer.vocab_size):
+            piece = tokenizer._convert_id_to_token(token_id)
+            if piece is not None:
+                text = piece.encode("utf-8")
+                score = tokenizer_json["model"]["vocab"][token_id][1]
+
+                toktype = SentencePieceTokenTypes.NORMAL
+                if token_id == unk_token_id:
+                    toktype = SentencePieceTokenTypes.UNKNOWN
+                elif token_id in tokenizer.all_special_ids:
+                    toktype = SentencePieceTokenTypes.CONTROL
+
+                tokens[token_id] = text
+                scores[token_id] = score
+                toktypes[token_id] = toktype
+
+        self.gguf_writer.add_tokenizer_model("t5")
+        self.gguf_writer.add_tokenizer_pre("default")
+        self.gguf_writer.add_token_list(tokens)
+        self.gguf_writer.add_token_scores(scores)
+        self.gguf_writer.add_token_types(toktypes)
+        self.gguf_writer.add_add_space_prefix(add_prefix)
+        self.gguf_writer.add_token_type_count(self.hparams.get("type_vocab_size", 0))
+        self.gguf_writer.add_remove_extra_whitespaces(remove_whitespaces)
+        if precompiled_charsmap:
+            self.gguf_writer.add_precompiled_charsmap(precompiled_charsmap)
+
+        special_vocab = gguf.SpecialVocab(self.dir_model, n_vocab=len(tokens))
+        special_vocab.add_to_gguf(self.gguf_writer)
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        name, gen = item
+
+        if name.startswith("deberta."):
+            name = name[8:]
+
+        if name == "embeddings.position_ids":
+            return None
+
+        # bypass BertModel.filter_tensors to keep pooler.dense for CLS
+        return super(BertModel, cls).filter_tensors((name, gen))
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name == "classifier.weight":
+            name = "classifier.out_proj.weight"
+        if name == "classifier.bias":
+            name = "classifier.out_proj.bias"
+        yield from super(BertModel, self).modify_tensors(data_torch, name, bid)
+
+
 @ModelBase.register("ModernBertModel", "ModernBertForMaskedLM", "ModernBertForSequenceClassification")
 class ModernBertModel(BertModel):
     model_arch = gguf.MODEL_ARCH.MODERN_BERT
