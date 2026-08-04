@@ -23,6 +23,7 @@
 #include <exception>
 #include <memory>
 #include <filesystem>
+#include <mutex>
 #include <utility>
 #include <fstream>
 
@@ -863,6 +864,13 @@ public:
 
     mtmd_context * mctx = nullptr;
     const llama_vocab * vocab = nullptr;
+
+    // llama_context::cross (the encoder output buffer used for T5/mT5-style
+    // encoder-decoder cross-attention) is a single shared struct, not scoped
+    // per sequence - only one encoder pass' output can be resident at a time.
+    // this guards the encode-then-rewrite-to-decoder-token step below so two
+    // encoder-decoder requests on this context can never race on it.
+    std::mutex encoder_mutex_;
 
     server_queue    queue_tasks;
     server_response queue_results;
@@ -3108,6 +3116,61 @@ private:
                                 SLT_DBG(slot, "prompt token %3d: %6d '%s'\n", i, input_tokens[i], common_token_to_piece(ctx_tgt, input_tokens[i]).c_str());
                             }
                         }*/
+
+                        // encoder-decoder models (T5, mT5, ...) need llama_encode() run once
+                        // over the *original* prompt before any decoding happens; llama-server's
+                        // slot/batch loop below only ever calls llama_decode(), so we do the
+                        // encoder pass here and then swap the slot's input down to just the
+                        // decoder start token, which the existing decode loop then processes
+                        // exactly like a 1-token prompt. ref: examples/simple/simple.cpp, which
+                        // does the same two calls for non-server usage.
+                        if (llama_model_has_encoder(model_tgt)) {
+                            // slot.task is `std::unique_ptr<const server_task>` so nothing
+                            // else in this file can mutate it after handoff; this slot owns
+                            // it exclusively for its lifetime, so rewriting it here (encoder
+                            // prompt -> single decoder-start token) is safe and contained to
+                            // this one branch.
+                            server_task & mut_task = const_cast<server_task &>(*slot.task);
+
+                            // prompt caching assumes reused KV corresponds to the same encoder
+                            // output; since every request's rewritten "prompt" collapses to the
+                            // same single decoder-start token, a cache hit here would silently
+                            // reuse KV computed against a *different* (or no) encoder pass.
+                            mut_task.params.cache_prompt = false;
+
+                            std::vector<llama_token> enc_tokens = mut_task.tokens.get_text_tokens();
+                            if (!enc_tokens.empty()) {
+                                std::lock_guard<std::mutex> enc_lock(encoder_mutex_);
+
+                                // llama_batch_get_one() tags every token with seq_id 0, but this
+                                // slot's decode phase (below, via the shared continuous `batch`)
+                                // tags its tokens with seq_id = slot.id. cross.seq_ids_enc must
+                                // match what the decode step looks up, or cross-attention finds
+                                // nothing for this sequence and generation degenerates - so build
+                                // the encoder batch by hand with the same seq_id.
+                                llama_batch enc_batch = llama_batch_init((int32_t) enc_tokens.size(), 0, 1);
+                                for (size_t i = 0; i < enc_tokens.size(); i++) {
+                                    common_batch_add(enc_batch, enc_tokens[i], (llama_pos) i, { slot.id }, false);
+                                }
+
+                                const int enc_ret = llama_encode(ctx_tgt, enc_batch);
+                                llama_batch_free(enc_batch);
+
+                                if (enc_ret != 0) {
+                                    send_error(slot, "failed to encode prompt for encoder-decoder model", ERROR_TYPE_SERVER);
+                                    slot.release();
+                                    return;
+                                }
+                            }
+
+                            llama_token dec_start = llama_model_decoder_start_token(model_tgt);
+                            if (dec_start == LLAMA_TOKEN_NULL) {
+                                dec_start = llama_vocab_bos(vocab);
+                            }
+
+                            mut_task.tokens.clear();
+                            mut_task.tokens.push_back(dec_start);
+                        }
 
                         // keep track how many tokens we can reuse from the previous state
                         int n_past = 0;
